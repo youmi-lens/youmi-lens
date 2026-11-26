@@ -29,6 +29,7 @@ describe('db-clock processing lease RPC migration static contract (pending revie
     expect(executable).toContain("set search_path = ''")
     expect(executable).toContain('clock_timestamp()')
     expect(executable).toContain('for no key update')
+    expect(executable).toContain('if not coalesce(v_reclaimed, false) then')
     expect(executable).not.toMatch(/\bnow\(\)/)
     expect(executable).toMatch(/revoke all on function public\.acquire_processing_lease\(uuid, uuid, uuid, integer\) from public/)
     expect(executable).toMatch(/revoke all on function public\.acquire_processing_lease\(uuid, uuid, uuid, integer\) from anon, authenticated/)

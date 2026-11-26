@@ -34,6 +34,7 @@ set search_path = ''
 as $$
 declare
   v_lease_token uuid;
+  v_now timestamptz;
   v_expires_at timestamptz;
   v_reclaimed boolean := false;
 begin
@@ -75,6 +76,20 @@ begin
     into v_lease_token, v_expires_at, v_reclaimed;
 
   if found and v_lease_token = p_lease_token then
+    -- On a fresh INSERT that waited on a concurrent uncommitted INSERT which
+    -- rolled back, VALUES(...) was evaluated BEFORE the lock wait. Recompute
+    -- lease_expires_at AFTER ownership is acquired so the winner always
+    -- receives its full intended TTL.
+    if not coalesce(v_reclaimed, false) then
+      v_now := clock_timestamp();
+      v_expires_at := v_now + make_interval(secs => p_ttl_ms / 1000.0);
+      update public.recording_processing_leases
+         set lease_expires_at = v_expires_at,
+             updated_at = v_now
+       where recording_id = p_recording_id
+         and lease_token = p_lease_token;
+    end if;
+
     return jsonb_build_object(
       'acquired', true,
       'reclaimed', coalesce(v_reclaimed, false),
