@@ -18,6 +18,7 @@
 
 import { WebSocket } from 'ws'
 import { getDashScopeBases } from './dashscopeEnv.mjs'
+import { createSentenceCommitter } from './liveSentenceCommitter.mjs'
 
 function makeTaskId() {
   // 32-char hex UUID (DashScope requirement)
@@ -51,6 +52,7 @@ export function createDashscopeStreamingSession(apiKey, callbacks = {}, options 
 
   let started = false
   let finished = false
+  let destroyed = false      // set by destroy(): no further callbacks to caller
   let taskFinished = false   // set when DashScope sends task-finished (intentional close)
   let diagLogged = false
   const pcmQueue = []  // buffers received before task-started handshake completes
@@ -68,10 +70,13 @@ export function createDashscopeStreamingSession(apiKey, callbacks = {}, options 
 
   /** When DashScope rarely sets sentence_end, interims never become finals � UI stuck in gray. Commit after brief audio pause. */
   const PAUSE_COMMIT_MS = Number(process.env.YOUMI_LIVE_PAUSE_COMMIT_MS || 580)
+  const PAUSE_HARD_COMMIT_MS = Math.max(
+    PAUSE_COMMIT_MS + 200,
+    Number(process.env.YOUMI_LIVE_PAUSE_HARD_COMMIT_MS || 1600),
+  )
   let pauseCommitTimer = null
-  let latestInterimText = ''
-  let lastEmittedFinalText = ''
-  let lastEmittedFinalAt = 0
+  let pauseHardCommitTimer = null
+  const committer = createSentenceCommitter()
 
   const tag = taskId.slice(-8)
   const L = (msg, data) =>
@@ -98,18 +103,24 @@ export function createDashscopeStreamingSession(apiKey, callbacks = {}, options 
       clearTimeout(pauseCommitTimer)
       pauseCommitTimer = null
     }
+    if (pauseHardCommitTimer) {
+      clearTimeout(pauseHardCommitTimer)
+      pauseHardCommitTimer = null
+    }
   }
 
-  function emitFinalDeduped(text, reason) {
+  /** Deliver committer decisions in order: append-only finals first, then uncommitted interim tail. */
+  function applyCommitterActions(actions) {
+    if (destroyed) return
+    for (const f of actions.finals) emitFinal(f.text, f.reason)
+    if (actions.interim !== null && !destroyed) onInterim?.(actions.interim)
+  }
+
+  function emitFinal(text, reason) {
+    if (destroyed) return
     const t = (text || '').trim()
     if (!t) return
     const now = Date.now()
-    if (t === lastEmittedFinalText && now - lastEmittedFinalAt < 2000) {
-      L('final deduped (same text)', { reason, len: t.length })
-      return
-    }
-    lastEmittedFinalText = t
-    lastEmittedFinalAt = now
     if (!T_first_final) {
       T_first_final = now
       L('TIMING first-final', {
@@ -119,9 +130,7 @@ export function createDashscopeStreamingSession(apiKey, callbacks = {}, options 
       })
     }
     L('final', { reason, len: t.length, sinceStartMs: now - T_create })
-    // Reset cadence counters on every sentence boundary (covers pause_commit path too)
     if (reason !== 'api_sentence_end') {
-      // api_sentence_end already reset above; only reset here for other reasons (pause_commit, flush)
       const gapMs = lastInterimAt ? now - lastInterimAt : -1
       console.info('[cadence] final', JSON.stringify({
         ts: now,
@@ -140,8 +149,12 @@ export function createDashscopeStreamingSession(apiKey, callbacks = {}, options 
     clearPauseCommitTimer()
     pauseCommitTimer = setTimeout(() => {
       pauseCommitTimer = null
-      emitFinalDeduped(latestInterimText, 'pause_commit')
+      applyCommitterActions(committer.pause(false))
     }, PAUSE_COMMIT_MS)
+    pauseHardCommitTimer = setTimeout(() => {
+      pauseHardCommitTimer = null
+      applyCommitterActions(committer.pause(true))
+    }, PAUSE_HARD_COMMIT_MS)
   }
 
   const drainQueue = () => {
@@ -167,10 +180,8 @@ export function createDashscopeStreamingSession(apiKey, callbacks = {}, options 
   const finish = () => {
     if (finished || !started || !ws || ws.readyState !== WebSocket.OPEN) return
     clearPauseCommitTimer()
-    if (latestInterimText.trim()) {
-      emitFinalDeduped(latestInterimText, 'flush_on_finish_task')
-      latestInterimText = ''
-    }
+    // Stop: commit only uncommitted text once; trailing sentence_end can still add new words.
+    applyCommitterActions(committer.flush())
     finished = true
     try {
       ws.send(JSON.stringify({
@@ -182,6 +193,8 @@ export function createDashscopeStreamingSession(apiKey, callbacks = {}, options 
   }
 
   const destroy = () => {
+    destroyed = true
+    committer.close()
     clearPauseCommitTimer()
     clearUpstreamPing()
     finished = true
@@ -296,6 +309,7 @@ export function createDashscopeStreamingSession(apiKey, callbacks = {}, options 
         diagLogged = true
       }
       // DashScope uses sentence_end / is_sentence_end; payloads may use bool, string, or 1.
+      const sentenceKey = sentence.sentence_id ?? null
       const endFlag = sentence.sentence_end ?? sentence.is_sentence_end
       const isFinal = truthySentenceEnd(endFlag)
       const now = Date.now()
@@ -311,7 +325,7 @@ export function createDashscopeStreamingSession(apiKey, callbacks = {}, options 
         }))
         lastInterimAt = 0
         lastInterimChars = 0
-        emitFinalDeduped(text, 'api_sentence_end')
+        applyCommitterActions(committer.sentenceEnd(sentenceKey, text))
       } else {
         interimCount++
         if (!T_first_interim) {
@@ -331,8 +345,7 @@ export function createDashscopeStreamingSession(apiKey, callbacks = {}, options 
             }),
           )
         }
-        latestInterimText = text
-        schedulePauseCommitFinal()
+        if (!finished) schedulePauseCommitFinal()
 
         // ── Cadence diagnostic ──────────────────────────────────────────────
         const gapMs = lastInterimAt ? now - lastInterimAt : -1
@@ -356,7 +369,7 @@ export function createDashscopeStreamingSession(apiKey, callbacks = {}, options 
         lastInterimChars = totalChars
         // ───────────────────────────────────────────────────────────────────
 
-        onInterim?.(text)
+        applyCommitterActions(committer.interim(sentenceKey, text))
       }
       return
     }
@@ -390,6 +403,7 @@ export function createDashscopeStreamingSession(apiKey, callbacks = {}, options 
 
   ws.on('close', (code, reason) => {
     clearUpstreamPing()
+    clearPauseCommitTimer()
     const reasonStr = bufReason(reason).slice(0, 500)
     // intentional = finished via finish-task (task-finished received) or explicitly destroyed
     const intentional = taskFinished || finished

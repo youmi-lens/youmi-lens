@@ -54,6 +54,7 @@ export function createLiveTranslationSession({
   let bufferText = ''
   let bufferIds = []
   let bufferTimer = null
+  let stopping = false
 
   const zhExtra = (out) => (translationLanguage === 'zh-Hans' ? { translation_zh: out } : {})
 
@@ -196,7 +197,7 @@ export function createLiveTranslationSession({
       if (!trimmed) return
       bufferText = appendSegment(bufferText, trimmed)
       if (!bufferIds.includes(id)) bufferIds.push(id)
-      if (shouldFlushBuffer(bufferText) === 'flush') {
+      if (stopping || shouldFlushBuffer(bufferText) === 'flush') {
         flushBuffer()
       } else {
         if (bufferTimer) clearTimer(bufferTimer)
@@ -204,11 +205,15 @@ export function createLiveTranslationSession({
       }
     },
 
-    /** Translate whatever has accumulated now (stream_stop). */
-    flush: flushBuffer,
+    /** Translate whatever has accumulated now (stream_stop) and flush any trailing post-stop finals immediately. */
+    flush() {
+      stopping = true
+      flushBuffer()
+    },
 
     /** Drop the pending buffer and timers without translating (re-start / close). */
     clear() {
+      stopping = false
       if (bufferTimer) {
         clearTimer(bufferTimer)
         bufferTimer = null

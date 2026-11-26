@@ -111,6 +111,7 @@ export function createDeepgramStreamingSession(apiKey, callbacks = {}, options =
   })
 
   ws.on('message', (data) => {
+    if (destroyed) return
     let msg
     try { msg = JSON.parse(String(data)) } catch { return }
     if (!firstResponseLogged) {
