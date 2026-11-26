@@ -34,7 +34,12 @@ const OTXN = 'orig-1'
 const MONTHLY = 'com.aydenz.youmilensipad.student.monthly'
 const ANNUAL = 'com.aydenz.youmilensipad.student.annual'
 
-beforeEach(() => { vi.useFakeTimers({ toFake: ['Date'] }); vi.setSystemTime(new Date('2098-09-15T00:00:00Z')) })
+// Deterministic test clock shared by all fixtures and assertions so the suite
+// never reads the host wall clock during collection or execution.
+const FIXED_NOW_ISO = '2098-09-15T00:00:00Z'
+const FIXED_NOW_MS = Date.parse(FIXED_NOW_ISO)
+
+beforeEach(() => { vi.useFakeTimers({ toFake: ['Date'] }); vi.setSystemTime(new Date(FIXED_NOW_MS)) })
 afterEach(() => vi.useRealTimers())
 
 const t = (iso) => new Date(iso).toISOString()
@@ -190,8 +195,8 @@ describe('M1-M12: monotonic subscription state', () => {
 
 describe('S1-S12: canonical active-status vocabulary', () => {
   const FUTURE = '2099-01-01T00:00:00.000Z'
-  const PAST = new Date(Date.now() - 86_400_000).toISOString()
-  const STARTED = new Date(Date.now() - 3_600_000).toISOString()
+  const PAST = new Date(FIXED_NOW_MS - 86_400_000).toISOString()
+  const STARTED = new Date(FIXED_NOW_MS - 3_600_000).toISOString()
   const ent = (status, expires = FUTURE) => ({
     plan_type: 'student_pass',
     status,
@@ -199,7 +204,7 @@ describe('S1-S12: canonical active-status vocabulary', () => {
     expires_at: expires,
     revoked_at: null,
   })
-  const now = Date.now()
+  const now = FIXED_NOW_MS
 
   it('S1: active + future expiry -> Student', () => expect(isEntitlementActive(ent('active'), now)).toBe(true))
   it('S2: grace_period + future expiry -> Student', () => expect(isEntitlementActive(ent('grace_period'), now)).toBe(true))
@@ -270,5 +275,55 @@ describe('R1-R15: restore idempotence and non-destructiveness', () => {
     const before = { ...db.table.row }
     // No purchases submitted -> no upsert call at all.
     expect(db.table.row).toEqual(before)
+  })
+})
+
+describe('expiry boundaries under deterministic test clock', () => {
+  const END_MS = Date.parse(P2_END)
+
+  it('fixes Date.now() deterministically and restores real timers between tests', () => {
+    expect(Date.now()).toBe(FIXED_NOW_MS)
+    vi.setSystemTime(new Date(FIXED_NOW_MS + 60_000))
+    expect(Date.now()).toBe(FIXED_NOW_MS + 60_000)
+    vi.setSystemTime(new Date(FIXED_NOW_MS))
+    expect(Date.now()).toBe(FIXED_NOW_MS)
+  })
+
+  it.each(SUBSCRIPTION_ACTIVE_STATUSES)('%s is active 1ms before expiration', (status) => {
+    expect(subscriptionStatusIsActive(status, P2_END, END_MS - 1)).toBe(true)
+  })
+
+  it.each(SUBSCRIPTION_ACTIVE_STATUSES)('%s is inactive exactly at expiration (exclusive boundary)', (status) => {
+    expect(subscriptionStatusIsActive(status, P2_END, END_MS)).toBe(false)
+  })
+
+  it.each(SUBSCRIPTION_ACTIVE_STATUSES)('%s is inactive after expiration', (status) => {
+    expect(subscriptionStatusIsActive(status, P2_END, END_MS + 1)).toBe(false)
+    expect(subscriptionStatusIsActive(status, P2_END, END_MS + 30 * 86_400_000)).toBe(false)
+  })
+
+  it('upsertSubscriptionState reflects active before expiry and expired once clock passes P2_END', async () => {
+    const beforeExpiry = await upsertSubscriptionState(
+      makeDb(stored({ purchased_at: P2, expires_at: P2_END })),
+      'u1',
+      verified({ purchaseDate: P2, appleExpiresDate: P2_END }),
+    )
+    expect(beforeExpiry.active).toBe(true)
+
+    vi.setSystemTime(new Date(END_MS))
+    const atExpiry = await upsertSubscriptionState(
+      makeDb(stored({ purchased_at: P2, expires_at: P2_END })),
+      'u1',
+      verified({ purchaseDate: P2, appleExpiresDate: P2_END }),
+    )
+    expect(atExpiry.active).toBe(false)
+
+    vi.setSystemTime(new Date(END_MS + 1_000))
+    const afterExpiry = await upsertSubscriptionState(
+      makeDb(stored({ purchased_at: P2, expires_at: P2_END })),
+      'u1',
+      verified({ purchaseDate: P2, appleExpiresDate: P2_END }),
+    )
+    expect(afterExpiry.active).toBe(false)
   })
 })
