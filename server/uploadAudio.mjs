@@ -10,6 +10,7 @@
  *   - mime:         MIME type, e.g. "audio/webm" or "audio/mp4"
  *   - duration_sec: recording duration in seconds (optional, used for early duration check)
  *   - course:       lecture course/title grouping (optional; defaults to "Course")
+ *   - course_id:    owned active Course UUID (optional for legacy/unfiled uploads)
  *   - title:        lecture title (optional; defaults to "Lecture")
  *   - live_transcript: canonical live caption text (optional)
  *   - live_transcript_raw: raw live caption text (optional)
@@ -98,13 +99,14 @@ export async function handleUploadAudio(req, res) {
     mime: rawMime,
     duration_sec: rawDuration,
     course: rawCourse,
+    course_id: rawCourseId,
     title: rawTitle,
     live_transcript: rawLiveTranscript,
     live_transcript_raw: rawLiveTranscriptRaw,
     translated_live_transcript: rawTranslatedLiveTranscript,
     source_language: rawSourceLanguage,
     translation_language: rawTranslationLanguage,
-  } = req.body
+  } = req.body ?? {}
   if (!recordingId || typeof recordingId !== 'string' || !/^[\w-]{8,}$/.test(recordingId)) {
     return res.status(400).json({ error: 'invalid_request', message: 'Invalid or missing recordingId' })
   }
@@ -115,7 +117,21 @@ export async function handleUploadAudio(req, res) {
   const mime = (rawMime || 'audio/webm').trim()
   const durationSec = rawDuration ? Number(rawDuration) : 0
   const course = cleanText(rawCourse, 'Course')
+  // Canonical course link. The client resolves this by id, never by re-deriving
+  // it from the `course` label here — a course rename must not orphan lectures.
+  const courseId = nullableText(rawCourseId)
   const title = cleanText(rawTitle, 'Lecture')
+  if (
+    rawCourseId != null
+    && rawCourseId !== ''
+    && (
+      typeof rawCourseId !== 'string'
+      || !courseId
+      || !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(courseId)
+    )
+  ) {
+    return res.status(400).json({ error: 'invalid_course', message: 'Choose a valid course before saving.' })
+  }
   const liveTranscript = nullableText(rawLiveTranscript)
   const liveTranscriptRaw = nullableText(rawLiveTranscriptRaw)
   const translatedLiveTranscript = nullableText(rawTranslatedLiveTranscript)
@@ -152,9 +168,10 @@ export async function handleUploadAudio(req, res) {
     return res.status(503).json({ error: 'server_error', message: 'Server storage not configured' })
   }
 
+  const existingSelectColumns = courseId ? 'id,user_id,storage_path,course_id' : 'id,user_id,storage_path'
   const { data: existingRecording, error: existingErr } = await adminClient
     .from('recordings')
-    .select('id,user_id,storage_path')
+    .select(existingSelectColumns)
     .eq('id', recordingId)
     .maybeSingle()
 
@@ -188,6 +205,40 @@ export async function handleUploadAudio(req, res) {
       error: 'recording_conflict',
       message: 'This recording id already belongs to another account. Save again as a new recording.',
     })
+  }
+
+  // Prevent upload retries from unexpectedly reassigning an already-associated
+  // recording to a different course before touching Storage or the database.
+  if (existingRecording && existingRecording.course_id && courseId && existingRecording.course_id !== courseId) {
+    console.warn(
+      '[upload-audio] course reassignment blocked on retry',
+      JSON.stringify({
+        userId: `${userId.slice(0, 8)}…`,
+        recordingId,
+      }),
+    )
+    return res.status(409).json({
+      error: 'course_conflict',
+      message: 'This recording is already associated with a different course.',
+    })
+  }
+
+  // The service client bypasses RLS. Validate the UUID against the authenticated
+  // owner BEFORE uploading audio or upserting a recording; never trust a label.
+  if (courseId) {
+    const { data: ownedCourse, error: courseError } = await adminClient
+      .from('courses')
+      .select('id')
+      .eq('id', courseId)
+      .eq('user_id', userId)
+      .is('deleted_at', null)
+      .maybeSingle()
+    if (courseError) {
+      return res.status(503).json({ error: 'course_lookup_failed', message: 'Could not verify the course. Your recording can be retried.' })
+    }
+    if (!ownedCourse) {
+      return res.status(404).json({ error: 'course_unavailable', message: 'This course is unavailable. Choose an active course before retrying.' })
+    }
   }
 
   console.warn(
@@ -226,6 +277,8 @@ export async function handleUploadAudio(req, res) {
     id: recordingId,
     user_id: userId,
     course,
+    // Omission preserves an existing association on legacy/iPad audio retries.
+    ...(courseId ? { course_id: courseId } : {}),
     title,
     duration_sec: Math.round(durationSec) || 0,
     mime,
