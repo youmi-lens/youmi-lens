@@ -24,13 +24,18 @@ class UpdateBuilder {
   eq(key, value) { this.filters.push(['eq', key, value]); return this }
   lt(key, value) { this.filters.push(['lt', key, value]); return this }
   lte(key, value) { this.filters.push(['lte', key, value]); return this }
+  gt(key, value) { this.filters.push(['gt', key, value]); return this }
   select() { return this }
   async maybeSingle() {
     const recordingId = this.filters.find(([, key]) => key === 'recording_id')?.[2]
     const row = this.db.rows.get(recordingId)
-    const matches = row && this.filters.every(([op, key, value]) => (
-      op === 'eq' ? row[key] === value : (op === 'lt' ? row[key] < value : row[key] <= value)
-    ))
+    const matches = row && this.filters.every(([op, key, value]) => {
+      if (op === 'eq') return row[key] === value
+      if (op === 'lt') return row[key] < value
+      if (op === 'lte') return row[key] <= value
+      if (op === 'gt') return row[key] > value
+      return false
+    })
     if (!matches) return { data: null, error: null }
     const next = { ...row, ...this.patch }
     this.db.rows.set(recordingId, next)
@@ -172,11 +177,14 @@ describe('durable processing lease', () => {
     expect(stale).toMatchObject({ acquired: true, reclaimed: true })
   })
 
-  it('renews and releases only the owning token', async () => {
+  it('renews and releases only the owning token and refuses renewal after expiry', async () => {
     const db = new FakeLeaseDb()
     await acquireProcessingLease(db, { recordingId: 'r1', userId: 'u1', leaseToken: 'owner', nowMs: 1_000, ttlMs: 500 })
     expect((await renewProcessingLease(db, { recordingId: 'r1', leaseToken: 'other', nowMs: 1_200, ttlMs: 500 })).renewed).toBe(false)
     expect((await renewProcessingLease(db, { recordingId: 'r1', leaseToken: 'owner', nowMs: 1_200, ttlMs: 500 })).renewed).toBe(true)
+    // Expiry is now 1_700; renewal at or after 1_700 must fail so an expired lease cannot revive itself.
+    expect((await renewProcessingLease(db, { recordingId: 'r1', leaseToken: 'owner', nowMs: 1_700, ttlMs: 500 })).renewed).toBe(false)
+    expect((await renewProcessingLease(db, { recordingId: 'r1', leaseToken: 'owner', nowMs: 2_000, ttlMs: 500 })).renewed).toBe(false)
     await releaseProcessingLease(db, { recordingId: 'r1', leaseToken: 'other' })
     expect(db.rows.has('r1')).toBe(true)
     await releaseProcessingLease(db, { recordingId: 'r1', leaseToken: 'owner' })

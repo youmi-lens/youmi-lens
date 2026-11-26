@@ -14,10 +14,14 @@ import {
 } from './betaGate.mjs'
 import { qwenLanguageFor, resolveContentLanguagePair, shouldTranslate, legacySummaryMirror } from './contentLanguages.mjs'
 import {
+  FENCING_REJECTION_CODES,
   PROCESSING_LEASE_TTL_MS,
   PROCESSING_RESUME_STAGES,
   acquireProcessingLease,
+  createFencedRecordingsDb,
   determineProcessingResumeStage,
+  fencedUpdateRecording,
+  isFencingRejectionError,
   newProcessingLeaseToken,
   processingAcceptedStatus,
   releaseProcessingLease,
@@ -411,15 +415,31 @@ export async function handleProcessRecording(req, res) {
       usingServiceRoleForRecordings,
     }),
   )
-  const { error: upErr } = await dbSb
-    .from('recordings')
-    .update({
+  // Fenced like every later write. Doubles as a fail-closed preflight: if the
+  // fencing RPC is not deployed, unavailable, or the lease was lost/expired
+  // between claim and enqueue, the job is refused before returning 202 or
+  // starting any paid AI work.
+  const enqueue = await fencedUpdateRecording(dbSb, {
+    recordingId,
+    userId,
+    leaseToken,
+    patch: {
       ai_status: 'queued',
       ai_error: null,
       ai_updated_at: now,
-    })
-    .eq('id', recordingId)
-    .eq('user_id', userId)
+    },
+  })
+  const upErr = enqueue.applied
+    ? null
+    : {
+        message: `PROCESSING_WRITE_REJECTED:${enqueue.reason}`,
+        code:
+          enqueue.reason === 'lease_lost'
+            ? FENCING_REJECTION_CODES.LEASE_LOST
+            : enqueue.reason === 'lease_expired'
+              ? FENCING_REJECTION_CODES.LEASE_EXPIRED
+              : FENCING_REJECTION_CODES.FENCE_UNAVAILABLE,
+      }
 
   if (upErr) {
     console.warn('[process-recording] supabase update error', JSON.stringify({ step: 'enqueue_ai_status_queued', recordingId }))
@@ -483,7 +503,7 @@ function jobLog(phase, payload) {
 
 async function runJob({
   userSb,
-  dbSb,
+  dbSb: rawDb,
   userId,
   email,
   recordingId,
@@ -494,6 +514,16 @@ async function runJob({
   leaseToken,
   usingServiceRoleForRecordings,
 }) {
+  // Every write this job makes to `recordings` is fenced by its lease token and
+  // DB-clock expiry inside one PostgreSQL transaction (public.fenced_update_recording).
+  // A worker whose lease expired or transferred, or whose fence cannot be verified,
+  // fails closed and writes nothing. Reads and lease-table operations pass through.
+  const dbSb = createFencedRecordingsDb(rawDb, {
+    recordingId,
+    userId,
+    leaseToken,
+    onRejected: (reason, patchKeys) => jobLog('write_rejected', { recordingId, reason, patchKeys }),
+  })
   const jobT0 = Date.now()
   // Bounded, content-free per-job timing — durations and stage outcomes only,
   // never transcript/summary text. uploadToJobStartMs is the only figure that
@@ -505,7 +535,10 @@ async function runJob({
   const stageOutcomes = { transcript: null, translation: null, summary: null }
   const heartbeat = setInterval(() => {
     void renewProcessingLease(dbSb, { recordingId, leaseToken }).then(({ renewed }) => {
-      if (!renewed) jobLog('lease_lost', { recordingId })
+      if (!renewed) {
+        dbSb.markLost('lease_lost')
+        jobLog('lease_lost', { recordingId })
+      }
     }).catch((error) => {
       jobLog('lease_renew_failed', { recordingId, message: error instanceof Error ? error.message : String(error) })
     })
@@ -559,7 +592,7 @@ async function runJob({
       .update(emptySuccessPayload)
       .eq('id', recordingId)
       .eq('user_id', userId)
-    if (error) {
+    if (error && !isFencingRejectionError(error)) {
       // Same fallback as the normal transcript-save path just above:
       // production's `recordings` table has no `transcript_raw` column
       // (PostgREST error PGRST204, "column ... not found in the schema
@@ -587,6 +620,9 @@ async function runJob({
         userIdPrefix: userId.slice(0, 8),
         payloadKeys: Object.keys(emptySuccessPayload),
       })
+      // Never convert a fencing rejection (lost/expired lease or unavailable fence)
+      // into an unrestricted failure write.
+      if (isFencingRejectionError(error)) return
       // The row must never be left stuck mid-flight (e.g. still
       // 'transcribing') if the empty-success write itself fails — that is a
       // real, if rare, failure the user should see, not a silent hang.
@@ -677,7 +713,9 @@ async function runJob({
       .eq('user_id', userId)
     if (stErr) {
       logPostgrestError('runJob update transcribing', stErr)
-      await markFailed('Could not update recording status.')
+      if (!isFencingRejectionError(stErr)) {
+        await markFailed('Could not update recording status.')
+      }
       return
     }
 
@@ -796,7 +834,7 @@ async function runJob({
       .update(transcriptSavePayload)
       .eq('id', recordingId)
       .eq('user_id', userId)
-    if (txErr) {
+    if (txErr && !isFencingRejectionError(txErr)) {
       const msg = String(txErr.message || '')
       const looksLikeMissingColumn = /transcript_raw|column/i.test(msg)
       if (looksLikeMissingColumn) {
@@ -828,7 +866,9 @@ async function runJob({
         userIdPrefix: userId.slice(0, 8),
         payloadKeys: transcriptSaveKeys,
       })
-      await markFailed('Could not save transcript after transcription.')
+      if (!isFencingRejectionError(txErr)) {
+        await markFailed('Could not save transcript after transcription.')
+      }
       return
     }
     stageTimings.transcript_persist_ms = Date.now() - transcriptPersistT0
@@ -931,7 +971,9 @@ async function runJob({
       .eq('user_id', userId)
     if (summarizingStatusErr) {
       logPostgrestError('runJob update summarizing', summarizingStatusErr, { recordingId })
-      await markFailed('Could not update recording status.')
+      if (!isFencingRejectionError(summarizingStatusErr)) {
+        await markFailed('Could not update recording status.')
+      }
       return
     }
 
@@ -1109,7 +1151,9 @@ async function runJob({
         payloadKeys: doneColumns,
         columnsWritten: doneColumns,
       })
-      await markFailed('Could not save summaries after processing.')
+      if (!isFencingRejectionError(doneErr)) {
+        await markFailed('Could not save summaries after processing.')
+      }
     } else {
       await tryOptionalV1PipelineExtras(
         dbSb,
@@ -1145,7 +1189,9 @@ async function runJob({
   } catch (e) {
     console.warn('[process-recording] job', e)
     jobLog('job_throw', { recordingId, message: e instanceof Error ? e.message : String(e) })
-    await markFailed('Something went wrong while processing this lecture.')
+    if (!dbSb.leaseLost && !isFencingRejectionError(e)) {
+      await markFailed('Something went wrong while processing this lecture.')
+    }
   } finally {
     clearInterval(heartbeat)
   }

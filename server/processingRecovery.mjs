@@ -137,6 +137,7 @@ export async function renewProcessingLease(db, {
     .update({ lease_expires_at: expiresAt, updated_at: now })
     .eq('recording_id', recordingId)
     .eq('lease_token', leaseToken)
+    .gt('lease_expires_at', now)
     .select('lease_token')
     .maybeSingle()
   if (error) throw error
@@ -160,3 +161,119 @@ export function processingAcceptedStatus(stage) {
 }
 
 export const PROCESSING_LEASE_TTL_MS = DEFAULT_LEASE_TTL_MS
+
+export const FENCING_REJECTION_CODES = Object.freeze({
+  LEASE_LOST: 'LEASE_LOST',
+  LEASE_EXPIRED: 'LEASE_EXPIRED',
+  FENCE_UNAVAILABLE: 'FENCE_UNAVAILABLE',
+})
+
+const FENCING_REJECTION_SET = new Set(Object.values(FENCING_REJECTION_CODES))
+
+export function isFencingRejectionError(error) {
+  return Boolean(error && typeof error === 'object' && FENCING_REJECTION_SET.has(error.code))
+}
+
+function rejectionCodeForReason(reason) {
+  if (reason === 'lease_lost') return FENCING_REJECTION_CODES.LEASE_LOST
+  if (reason === 'lease_expired') return FENCING_REJECTION_CODES.LEASE_EXPIRED
+  return FENCING_REJECTION_CODES.FENCE_UNAVAILABLE
+}
+
+/**
+ * Atomic fenced write via public.fenced_update_recording: verifies non-expired
+ * lease ownership (DB clock, FOR NO KEY UPDATE) and updates public.recordings in
+ * ONE PostgreSQL transaction.
+ *
+ * FAIL CLOSED: anything other than an explicit `{ applied: true }` — an RPC error,
+ * missing function, thrown network error, or malformed response — returns
+ * `{ applied: false, ... }`. No unfenced fallback is ever attempted.
+ *
+ * @returns {Promise<{applied: boolean, reason: string, columns?: string[], error?: unknown}>}
+ */
+export async function fencedUpdateRecording(db, { recordingId, userId, leaseToken, patch }) {
+  let res
+  try {
+    res = await db.rpc('fenced_update_recording', {
+      p_recording_id: recordingId,
+      p_user_id: userId,
+      p_lease_token: leaseToken,
+      p_patch: patch,
+    })
+  } catch (error) {
+    return { applied: false, reason: 'rpc_unavailable', error }
+  }
+  if (!res || res.error) return { applied: false, reason: 'rpc_error', error: res?.error }
+  const d = res.data
+  if (!d || typeof d !== 'object' || typeof d.applied !== 'boolean') {
+    return { applied: false, reason: 'rpc_bad_response' }
+  }
+  if (!d.applied) {
+    return { applied: false, reason: typeof d.reason === 'string' ? d.reason : 'not_applied' }
+  }
+  return { applied: true, reason: 'applied', columns: Array.isArray(d.columns) ? d.columns : [] }
+}
+
+/**
+ * Scoped DB handle for a single processing job. Every `recordings` mutation is
+ * forced through `fencedUpdateRecording` with this job's `(recordingId, userId, leaseToken)`.
+ *
+ * - `lease_lost` and `lease_expired` are sticky: once ownership is lost or expired,
+ *   subsequent writes fail closed immediately without another RPC round trip.
+ * - `FENCE_UNAVAILABLE` (transient outage / missing RPC) fails closed without marking
+ *   the lease permanently lost and never falls back to a direct table write.
+ * - Only `.update(patch).eq('id', recordingId).eq('user_id', userId)` is permitted on
+ *   `recordings`; inserts, deletes, or mismatched filters throw so no unfenced write
+ *   can slip through.
+ */
+export function createFencedRecordingsDb(db, { recordingId, userId, leaseToken, onRejected = () => {} }) {
+  let lostReason = null
+  const makeError = (reason) => ({
+    error: {
+      message: `PROCESSING_WRITE_REJECTED:${reason}`,
+      code: rejectionCodeForReason(reason),
+      reason,
+    },
+  })
+  const recordings = () => ({
+    select: (...args) => db.from('recordings').select(...args),
+    insert: () => { throw new Error('processing jobs may not insert recordings') },
+    delete: () => { throw new Error('processing jobs may not delete recordings') },
+    update(patch) {
+      const filters = {}
+      const builder = {
+        eq(column, value) {
+          filters[column] = value
+          return builder
+        },
+        then(resolve, reject_) {
+          const run = async () => {
+            if (filters.id !== recordingId || filters.user_id !== userId || Object.keys(filters).length !== 2) {
+              throw new Error("fenced recordings update must target exactly this job's recording and user")
+            }
+            if (lostReason) return makeError(lostReason)
+            const r = await fencedUpdateRecording(db, { recordingId, userId, leaseToken, patch })
+            if (r.applied) return { error: null }
+            if (r.reason === 'lease_lost' || r.reason === 'lease_expired') {
+              lostReason = r.reason
+            }
+            onRejected(r.reason, Object.keys(patch ?? {}))
+            return makeError(r.reason)
+          }
+          return run().then(resolve, reject_)
+        },
+      }
+      return builder
+    },
+  })
+  return {
+    from: (table) => (table === 'recordings' ? recordings() : db.from(table)),
+    storage: db.storage,
+    rpc: (...args) => db.rpc(...args),
+    markLost: (reason = 'lease_lost') => {
+      if (!lostReason) lostReason = reason
+    },
+    get leaseLost() { return Boolean(lostReason) },
+    get leaseLostReason() { return lostReason },
+  }
+}
