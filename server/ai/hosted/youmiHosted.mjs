@@ -21,6 +21,7 @@
 
 import { buildSummarizeMessages } from '../summarizePrompt.mjs'
 import { extractSummaryFields, parseJsonObjectLoose, summaryShapeDiagnostic } from '../summaryResponseParsing.mjs'
+import { chatErrorFromException, chatErrorFromResponse, chatFailureLogLine } from '../../chatProviderError.mjs'
 import { qwenLanguageFor, resolveContentLanguagePair, shouldTranslate } from '../../contentLanguages.mjs'
 import {
   getDashScopeEffectiveKey,
@@ -127,24 +128,35 @@ async function chatCompleteJson(messages, opts = {}) {
     return withDashScopeHttpFallback({
       name: 'chat_complete',
       op: async (att) => {
-        const r = await dashScopeFetch(att.bases.compatChat, {
-          method: 'POST',
-          headers: {
-            Authorization: `Bearer ${att.key}`,
-            'Content-Type': 'application/json',
-          },
-          body: JSON.stringify({
-            model: dashModel,
-            temperature: opts.temperature ?? 0.3,
-            ...(Number.isInteger(opts.maxTokens) ? { max_tokens: opts.maxTokens } : {}),
-            ...(opts.responseFormat ? { response_format: opts.responseFormat } : {}),
-            messages,
-          }),
-        })
+        const diagCtx = { model: dashModel, region: att.tag.startsWith('intl') ? 'intl' : 'cn', attempt: att.tag }
+        let r
+        try {
+          r = await dashScopeFetch(att.bases.compatChat, {
+            method: 'POST',
+            headers: {
+              Authorization: `Bearer ${att.key}`,
+              'Content-Type': 'application/json',
+            },
+            body: JSON.stringify({
+              model: dashModel,
+              temperature: opts.temperature ?? 0.3,
+              ...(Number.isInteger(opts.maxTokens) ? { max_tokens: opts.maxTokens } : {}),
+              ...(opts.responseFormat ? { response_format: opts.responseFormat } : {}),
+              messages,
+            }),
+          })
+        } catch (netErr) {
+          // No response at all (DNS, reset, timeout). Logged without the request or any secret.
+          const e = chatErrorFromException(netErr, diagCtx)
+          console.warn('[youmiHosted] chat_failed', chatFailureLogLine(e))
+          throw e
+        }
         const raw = await r.text()
         if (!r.ok) {
-          console.warn('[youmiHosted] dash chat', r.status, raw.slice(0, 200))
-          throw new Error('HOSTED_CHAT_FAILED')
+          // Allow-listed, scrubbed diagnostics only: status, provider code, request id, rate-limit headers.
+          const e = chatErrorFromResponse({ status: r.status, headers: r.headers, rawBody: raw, ...diagCtx })
+          console.warn('[youmiHosted] chat_failed', chatFailureLogLine(e))
+          throw e
         }
         const data = JSON.parse(raw)
         const choice = data.choices?.[0]
