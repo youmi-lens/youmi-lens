@@ -15,34 +15,6 @@ const uploaded = {
   translation_language: 'zh-Hans',
 }
 
-class UpdateBuilder {
-  constructor(db, patch) {
-    this.db = db
-    this.patch = patch
-    this.filters = []
-  }
-  eq(key, value) { this.filters.push(['eq', key, value]); return this }
-  lt(key, value) { this.filters.push(['lt', key, value]); return this }
-  lte(key, value) { this.filters.push(['lte', key, value]); return this }
-  gt(key, value) { this.filters.push(['gt', key, value]); return this }
-  select() { return this }
-  async maybeSingle() {
-    const recordingId = this.filters.find(([, key]) => key === 'recording_id')?.[2]
-    const row = this.db.rows.get(recordingId)
-    const matches = row && this.filters.every(([op, key, value]) => {
-      if (op === 'eq') return row[key] === value
-      if (op === 'lt') return row[key] < value
-      if (op === 'lte') return row[key] <= value
-      if (op === 'gt') return row[key] > value
-      return false
-    })
-    if (!matches) return { data: null, error: null }
-    const next = { ...row, ...this.patch }
-    this.db.rows.set(recordingId, next)
-    return { data: { lease_token: next.lease_token }, error: null }
-  }
-}
-
 class DeleteBuilder {
   constructor(db) { this.db = db; this.filters = [] }
   eq(key, value) { this.filters.push([key, value]); return this }
@@ -56,17 +28,55 @@ class DeleteBuilder {
 
 class FakeLeaseDb {
   rows = new Map()
+  dbNowMs = 1_000
+  rpcCalls = []
   from(table) {
     expect(table).toBe('recording_processing_leases')
     return {
-      insert: async (row) => {
-        if (this.rows.has(row.recording_id)) return { error: { code: '23505' } }
-        this.rows.set(row.recording_id, { ...row })
-        return { error: null }
-      },
-      update: (patch) => new UpdateBuilder(this, patch),
       delete: () => new DeleteBuilder(this),
     }
+  }
+  async rpc(name, params) {
+    this.rpcCalls.push({ name, params })
+    if (name === 'acquire_processing_lease') {
+      const { p_recording_id, p_user_id, p_lease_token, p_ttl_ms } = params
+      const existing = this.rows.get(p_recording_id)
+      if (!existing) {
+        const expiresAt = new Date(this.dbNowMs + p_ttl_ms).toISOString()
+        this.rows.set(p_recording_id, {
+          recording_id: p_recording_id,
+          user_id: p_user_id,
+          lease_token: p_lease_token,
+          lease_expires_at: expiresAt,
+        })
+        return { data: { acquired: true, reclaimed: false, expires_at: expiresAt, reason: 'acquired' }, error: null }
+      }
+      if (Date.parse(existing.lease_expires_at) <= this.dbNowMs) {
+        const expiresAt = new Date(this.dbNowMs + p_ttl_ms).toISOString()
+        this.rows.set(p_recording_id, {
+          recording_id: p_recording_id,
+          user_id: p_user_id,
+          lease_token: p_lease_token,
+          lease_expires_at: expiresAt,
+        })
+        return { data: { acquired: true, reclaimed: true, expires_at: expiresAt, reason: 'reclaimed' }, error: null }
+      }
+      return { data: { acquired: false, reclaimed: false, reason: 'lease_active' }, error: null }
+    }
+    if (name === 'renew_processing_lease') {
+      const { p_recording_id, p_lease_token, p_ttl_ms } = params
+      const existing = this.rows.get(p_recording_id)
+      if (!existing || existing.lease_token !== p_lease_token) {
+        return { data: { renewed: false, reason: 'lease_lost' }, error: null }
+      }
+      if (Date.parse(existing.lease_expires_at) <= this.dbNowMs) {
+        return { data: { renewed: false, reason: 'lease_expired' }, error: null }
+      }
+      const expiresAt = new Date(this.dbNowMs + p_ttl_ms).toISOString()
+      this.rows.set(p_recording_id, { ...existing, lease_expires_at: expiresAt })
+      return { data: { renewed: true, reason: 'renewed', expires_at: expiresAt }, error: null }
+    }
+    return { data: null, error: { code: '42883', message: `function ${name} does not exist` } }
   }
 }
 
@@ -157,10 +167,10 @@ describe('processing recovery stage selection', () => {
   })
 })
 
-describe('durable processing lease', () => {
+describe('durable processing lease (DB-clock RPC)', () => {
   it('allows only one concurrent claimant for a recording', async () => {
     const db = new FakeLeaseDb()
-    const args = { recordingId: 'r1', userId: 'u1', nowMs: 1_000, ttlMs: 500 }
+    const args = { recordingId: 'r1', userId: 'u1', ttlMs: 500 }
     const [a, b] = await Promise.all([
       acquireProcessingLease(db, { ...args, leaseToken: 'a' }),
       acquireProcessingLease(db, { ...args, leaseToken: 'b' }),
@@ -168,27 +178,56 @@ describe('durable processing lease', () => {
     expect([a.acquired, b.acquired].filter(Boolean)).toHaveLength(1)
   })
 
-  it('reclaims an expired worker lease and rejects reclaim before expiry', async () => {
+  it('reclaims an expired worker lease using DB clock and rejects reclaim before DB expiry regardless of worker clock', async () => {
     const db = new FakeLeaseDb()
-    await acquireProcessingLease(db, { recordingId: 'r1', userId: 'u1', leaseToken: 'old', nowMs: 1_000, ttlMs: 500 })
-    const early = await acquireProcessingLease(db, { recordingId: 'r1', userId: 'u1', leaseToken: 'early', nowMs: 1_499, ttlMs: 500 })
-    const stale = await acquireProcessingLease(db, { recordingId: 'r1', userId: 'u1', leaseToken: 'new', nowMs: 1_500, ttlMs: 500 })
+    db.dbNowMs = 1_000
+    await acquireProcessingLease(db, { recordingId: 'r1', userId: 'u1', leaseToken: 'old', ttlMs: 500 })
+    // Even if a caller passes a skewed worker clock, RPC params carry zero worker timestamps
+    db.dbNowMs = 1_499
+    const early = await acquireProcessingLease(db, { recordingId: 'r1', userId: 'u1', leaseToken: 'early', ttlMs: 500 })
     expect(early.acquired).toBe(false)
+    db.dbNowMs = 1_500
+    const stale = await acquireProcessingLease(db, { recordingId: 'r1', userId: 'u1', leaseToken: 'new', ttlMs: 500 })
     expect(stale).toMatchObject({ acquired: true, reclaimed: true })
+    for (const call of db.rpcCalls) {
+      expect('nowMs' in call.params).toBe(false)
+      expect('p_now' in call.params).toBe(false)
+    }
   })
 
-  it('renews and releases only the owning token and refuses renewal after expiry', async () => {
+  it('renews and releases only the owning token and refuses renewal after DB expiry', async () => {
     const db = new FakeLeaseDb()
-    await acquireProcessingLease(db, { recordingId: 'r1', userId: 'u1', leaseToken: 'owner', nowMs: 1_000, ttlMs: 500 })
-    expect((await renewProcessingLease(db, { recordingId: 'r1', leaseToken: 'other', nowMs: 1_200, ttlMs: 500 })).renewed).toBe(false)
-    expect((await renewProcessingLease(db, { recordingId: 'r1', leaseToken: 'owner', nowMs: 1_200, ttlMs: 500 })).renewed).toBe(true)
-    // Expiry is now 1_700; renewal at or after 1_700 must fail so an expired lease cannot revive itself.
-    expect((await renewProcessingLease(db, { recordingId: 'r1', leaseToken: 'owner', nowMs: 1_700, ttlMs: 500 })).renewed).toBe(false)
-    expect((await renewProcessingLease(db, { recordingId: 'r1', leaseToken: 'owner', nowMs: 2_000, ttlMs: 500 })).renewed).toBe(false)
+    db.dbNowMs = 1_000
+    await acquireProcessingLease(db, { recordingId: 'r1', userId: 'u1', leaseToken: 'owner', ttlMs: 500 })
+    db.dbNowMs = 1_200
+    expect((await renewProcessingLease(db, { recordingId: 'r1', leaseToken: 'other', ttlMs: 500 })).renewed).toBe(false)
+    expect((await renewProcessingLease(db, { recordingId: 'r1', leaseToken: 'owner', ttlMs: 500 })).renewed).toBe(true)
+    // DB expiry is now 1_700; renewal at or after 1_700 must fail so an expired lease cannot revive itself.
+    db.dbNowMs = 1_700
+    expect((await renewProcessingLease(db, { recordingId: 'r1', leaseToken: 'owner', ttlMs: 500 })).renewed).toBe(false)
+    db.dbNowMs = 2_000
+    expect((await renewProcessingLease(db, { recordingId: 'r1', leaseToken: 'owner', ttlMs: 500 })).renewed).toBe(false)
     await releaseProcessingLease(db, { recordingId: 'r1', leaseToken: 'other' })
     expect(db.rows.has('r1')).toBe(true)
     await releaseProcessingLease(db, { recordingId: 'r1', leaseToken: 'owner' })
     expect(db.rows.has('r1')).toBe(false)
+  })
+
+  it('fails closed when lease RPC is missing, returns an error, or returns a malformed payload (no direct table fallback)', async () => {
+    const missingRpcDb = { from: vi.fn(), rpc: async () => ({ data: null, error: { code: '42883', message: 'not found' } }) }
+    await expect(acquireProcessingLease(missingRpcDb, { recordingId: 'r1', userId: 'u1', leaseToken: 'a' })).rejects.toMatchObject({ code: '42883' })
+    await expect(renewProcessingLease(missingRpcDb, { recordingId: 'r1', leaseToken: 'a' })).rejects.toMatchObject({ code: '42883' })
+    expect(missingRpcDb.from).not.toHaveBeenCalled()
+
+    const noRpcMethodDb = { from: vi.fn() }
+    await expect(acquireProcessingLease(noRpcMethodDb, { recordingId: 'r1', userId: 'u1', leaseToken: 'a' })).rejects.toThrow('LEASE_RPC_UNAVAILABLE')
+    await expect(renewProcessingLease(noRpcMethodDb, { recordingId: 'r1', leaseToken: 'a' })).rejects.toThrow('LEASE_RPC_UNAVAILABLE')
+    expect(noRpcMethodDb.from).not.toHaveBeenCalled()
+
+    const badPayloadDb = { from: vi.fn(), rpc: async () => ({ data: { unexpected: true }, error: null }) }
+    await expect(acquireProcessingLease(badPayloadDb, { recordingId: 'r1', userId: 'u1', leaseToken: 'a' })).rejects.toThrow('LEASE_RPC_BAD_RESPONSE')
+    await expect(renewProcessingLease(badPayloadDb, { recordingId: 'r1', leaseToken: 'a' })).rejects.toThrow('LEASE_RPC_BAD_RESPONSE')
+    expect(badPayloadDb.from).not.toHaveBeenCalled()
   })
 
   it('lets different recordings process independently', async () => {

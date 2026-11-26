@@ -79,69 +79,73 @@ export function newProcessingLeaseToken() {
   return randomUUID()
 }
 
-function leaseExpiry(nowMs, ttlMs) {
-  return new Date(nowMs + ttlMs).toISOString()
-}
-
 /**
- * Claim by INSERT first. If a row already exists, a conditional UPDATE may
- * reclaim it only after expiry. PostgreSQL rechecks the UPDATE predicate after
- * waiting on a concurrent row lock, so only one stale-lease claimant wins.
+ * Atomically claim or reclaim an expired processing lease via PostgreSQL RPC
+ * `public.acquire_processing_lease`. Expiry is evaluated and generated strictly
+ * by PostgreSQL `clock_timestamp()` — worker-local clocks never authorize
+ * acquisition or takeover.
+ *
+ * FAIL CLOSED: any RPC/DB error, missing function, or malformed response throws
+ * rather than falling back to unsafe direct table updates.
  */
 export async function acquireProcessingLease(db, {
   recordingId,
   userId,
   leaseToken,
-  nowMs = Date.now(),
   ttlMs = DEFAULT_LEASE_TTL_MS,
 }) {
-  const now = new Date(nowMs).toISOString()
-  const expiresAt = leaseExpiry(nowMs, ttlMs)
-  const row = {
-    recording_id: recordingId,
-    user_id: userId,
-    lease_token: leaseToken,
-    lease_expires_at: expiresAt,
-    updated_at: now,
+  if (!db || typeof db.rpc !== 'function') {
+    throw new Error('LEASE_RPC_UNAVAILABLE: db.rpc is required for acquire_processing_lease')
   }
-  const inserted = await db.from('recording_processing_leases').insert(row)
-  if (!inserted.error) return { acquired: true, expiresAt, reclaimed: false }
-  if (inserted.error.code !== '23505') throw inserted.error
-
-  const { data, error } = await db
-    .from('recording_processing_leases')
-    .update({
-      user_id: userId,
-      lease_token: leaseToken,
-      lease_expires_at: expiresAt,
-      updated_at: now,
-    })
-    .eq('recording_id', recordingId)
-    .lte('lease_expires_at', now)
-    .select('lease_token')
-    .maybeSingle()
+  const { data, error } = await db.rpc('acquire_processing_lease', {
+    p_recording_id: recordingId,
+    p_user_id: userId,
+    p_lease_token: leaseToken,
+    p_ttl_ms: ttlMs,
+  })
   if (error) throw error
-  return { acquired: data?.lease_token === leaseToken, expiresAt, reclaimed: Boolean(data) }
+  if (!data || typeof data !== 'object' || typeof data.acquired !== 'boolean') {
+    throw new Error('LEASE_RPC_BAD_RESPONSE: acquire_processing_lease returned malformed payload')
+  }
+  return {
+    acquired: data.acquired,
+    expiresAt: typeof data.expires_at === 'string' ? data.expires_at : null,
+    reclaimed: Boolean(data.reclaimed),
+    reason: typeof data.reason === 'string' ? data.reason : (data.acquired ? 'acquired' : 'lease_active'),
+  }
 }
 
+/**
+ * Atomically renew an active processing lease via PostgreSQL RPC
+ * `public.renew_processing_lease`. Locks the lease row (FOR NO KEY UPDATE) and
+ * checks token + live PostgreSQL `clock_timestamp()` so a behind-clock worker
+ * or a lock-delayed renewal can never revive an expired lease.
+ *
+ * FAIL CLOSED: any RPC/DB error, missing function, or malformed response throws
+ * rather than falling back to unsafe direct table updates.
+ */
 export async function renewProcessingLease(db, {
   recordingId,
   leaseToken,
-  nowMs = Date.now(),
   ttlMs = DEFAULT_LEASE_TTL_MS,
 }) {
-  const now = new Date(nowMs).toISOString()
-  const expiresAt = leaseExpiry(nowMs, ttlMs)
-  const { data, error } = await db
-    .from('recording_processing_leases')
-    .update({ lease_expires_at: expiresAt, updated_at: now })
-    .eq('recording_id', recordingId)
-    .eq('lease_token', leaseToken)
-    .gt('lease_expires_at', now)
-    .select('lease_token')
-    .maybeSingle()
+  if (!db || typeof db.rpc !== 'function') {
+    throw new Error('LEASE_RPC_UNAVAILABLE: db.rpc is required for renew_processing_lease')
+  }
+  const { data, error } = await db.rpc('renew_processing_lease', {
+    p_recording_id: recordingId,
+    p_lease_token: leaseToken,
+    p_ttl_ms: ttlMs,
+  })
   if (error) throw error
-  return { renewed: data?.lease_token === leaseToken, expiresAt }
+  if (!data || typeof data !== 'object' || typeof data.renewed !== 'boolean') {
+    throw new Error('LEASE_RPC_BAD_RESPONSE: renew_processing_lease returned malformed payload')
+  }
+  return {
+    renewed: data.renewed,
+    expiresAt: typeof data.expires_at === 'string' ? data.expires_at : null,
+    reason: typeof data.reason === 'string' ? data.reason : (data.renewed ? 'renewed' : 'lease_lost'),
+  }
 }
 
 export async function releaseProcessingLease(db, { recordingId, leaseToken }) {
