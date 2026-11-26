@@ -22,13 +22,14 @@ describe('fenced_update_recording migration static contract (pending review, not
     expect(existsSync(new URL('20261125000000_fenced_recording_updates.down.sql', pendingDir))).toBe(true)
   })
 
-  it('locks the lease row (FOR NO KEY UPDATE), checks token and DB-clock expiry, then updates recordings in one transaction', () => {
+  it('locks the lease row (FOR NO KEY UPDATE), checks token and live clock_timestamp() expiry, then updates recordings in one transaction', () => {
     const lockIdx = executable.indexOf('for no key update')
-    const expiryIdx = executable.indexOf('v_lease_expires_at <= now()')
+    const expiryIdx = executable.indexOf('v_lease_expires_at <= clock_timestamp()')
     const writeIdx = executable.indexOf('update public.recordings')
     expect(lockIdx).toBeGreaterThan(0)
     expect(expiryIdx).toBeGreaterThan(lockIdx)
     expect(writeIdx).toBeGreaterThan(expiryIdx)
+    expect(executable).not.toContain('v_lease_expires_at <= now()')
     expect(executable).toContain("jsonb_build_object('applied', false, 'reason', 'lease_lost')")
     expect(executable).toContain("jsonb_build_object('applied', false, 'reason', 'lease_expired')")
   })
@@ -41,18 +42,26 @@ describe('fenced_update_recording migration static contract (pending review, not
     expect(executable).toMatch(/grant execute on function public\.fenced_update_recording\(uuid, uuid, uuid, jsonb\) to service_role/)
   })
 
-  it('enforces a strict allow-list of processing columns and rejects empty or disallowed patches', () => {
-    const listMatch = executable.match(/v_allowed constant text\[\] := array\[([\s\S]*?)\];/)
-    expect(listMatch).not.toBeNull()
-    const allowList = listMatch[1]
+  it('enforces strict required vs optional allow-lists and rejects empty or disallowed patches', () => {
+    const reqMatch = executable.match(/v_required_allowed constant text\[\] := array\[([\s\S]*?)\];/)
+    const optMatch = executable.match(/v_optional_allowed constant text\[\] := array\[([\s\S]*?)\];/)
+    expect(reqMatch).not.toBeNull()
+    expect(optMatch).not.toBeNull()
+    const combined = `${reqMatch[1]}\n${optMatch[1]}`
     for (const forbidden of ['id', 'user_id', 'storage_path', 'duration_sec', 'course', 'course_id', 'title', 'created_at']) {
-      expect(allowList).not.toContain(`'${forbidden}'`)
+      expect(combined).not.toContain(`'${forbidden}'`)
     }
-    for (const allowed of ['transcript', 'transcript_raw', 'translated_transcript', 'transcript_zh', 'summary_en', 'summary_zh', 'source_summary', 'translated_summary', 'ai_status', 'ai_error', 'ai_updated_at', 'transcript_ready', 'summary_ready', 'translation_ready', 'ai_pipeline_timing']) {
-      expect(allowList).toContain(`'${allowed}'`)
+    for (const required of ['transcript', 'summary_en', 'summary_zh', 'source_summary', 'translated_summary', 'ai_status', 'ai_error', 'ai_updated_at']) {
+      expect(reqMatch[1]).toContain(`'${required}'`)
+    }
+    for (const optional of ['transcript_raw', 'translated_transcript', 'transcript_zh', 'transcript_ready', 'summary_ready', 'translation_ready', 'ai_pipeline_timing']) {
+      expect(optMatch[1]).toContain(`'${optional}'`)
     }
     expect(executable).toContain('is not writable by processing jobs')
     expect(executable).toContain('patch must contain at least one column')
+    expect(executable).toContain("'missing_required_columns'")
+    expect(executable).toContain("'no_writable_columns'")
+    expect(executable).toContain("'skipped_optional'")
   })
 
   it('does not delete, truncate, drop, or touch any billing/subscription/entitlement tables', () => {
@@ -138,6 +147,18 @@ describe('fenced_update_recording SQL execution (in-process PostgreSQL)', () => 
       expect(ok.rows[0].r.applied).toBe(true)
       expect(ok.rows[0].r.columns).toContain('transcript')
       expect(ok.rows[0].r.columns).not.toContain('transcript_raw')
+      expect(ok.rows[0].r.skipped_optional).toEqual(['transcript_raw'])
+
+      // Patch with ONLY an absent optional column must NOT return applied:true
+      const onlyOptionalAbsent = await db.query(
+        'select public.fenced_update_recording($1, $2, $3, $4::jsonb) as r',
+        [R, U, TA, JSON.stringify({ transcript_raw: 'RAW-ONLY' })],
+      )
+      expect(onlyOptionalAbsent.rows[0].r).toEqual({
+        applied: false,
+        reason: 'no_writable_columns',
+        skipped_optional: ['transcript_raw'],
+      })
 
       // Expired lease without takeover -> rejected with lease_expired
       await db.query("update public.recording_processing_leases set lease_expires_at = now() - interval '1 second' where recording_id = $1", [R])
@@ -193,6 +214,33 @@ describe('fenced_update_recording SQL execution (in-process PostgreSQL)', () => 
       await expect(
         db.query('select public.fenced_update_recording($1, $2, $3, $4::jsonb)', [R, U, TA, JSON.stringify({ ai_status: 'done' })]),
       ).rejects.toThrow(/does not exist/)
+    } finally {
+      await db.close()
+    }
+  })
+
+  it('fails closed (missing_required_columns) when a required processing column is absent in the schema', async () => {
+    const db = await makePg()
+    try {
+      await db.query(
+        "insert into public.recording_processing_leases(recording_id, user_id, lease_token, lease_expires_at) values ($1, $2, $3, now() + interval '10 minutes')",
+        [R, U, TA],
+      )
+      await db.exec('alter table public.recordings drop column source_summary')
+
+      const missingReq = await db.query(
+        'select public.fenced_update_recording($1, $2, $3, $4::jsonb) as r',
+        [R, U, TA, JSON.stringify({ source_summary: 'S-NEW', ai_status: 'done' })],
+      )
+      expect(missingReq.rows[0].r).toEqual({
+        applied: false,
+        reason: 'missing_required_columns',
+        missing_required: ['source_summary'],
+      })
+
+      // Ensure ai_status was NOT partially updated when source_summary was missing
+      const row = (await db.query('select ai_status from public.recordings where id = $1', [R])).rows[0]
+      expect(row.ai_status).toBe('summarizing')
     } finally {
       await db.close()
     }

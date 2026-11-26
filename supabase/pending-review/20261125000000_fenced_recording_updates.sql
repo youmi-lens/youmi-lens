@@ -43,18 +43,29 @@ security definer
 set search_path = public, pg_temp
 as $$
 declare
-  -- Strict allow-list of processing-owned columns on public.recordings.
-  -- Any key outside this set raises an exception (never silently ignored).
-  v_allowed constant text[] := array[
-    'transcript', 'transcript_raw', 'translated_transcript', 'transcript_zh',
+  -- Strict allow-list split into required core processing columns vs optional
+  -- compatibility columns. Any key outside the union raises SQLSTATE 22023.
+  -- Missing required columns fail closed (applied=false, reason=missing_required_columns).
+  -- Missing optional columns are skipped only when at least one column is written,
+  -- and are explicitly reported in skipped_optional.
+  v_required_allowed constant text[] := array[
+    'transcript',
     'summary_en', 'summary_zh', 'source_summary', 'translated_summary',
-    'ai_status', 'ai_error', 'ai_updated_at',
+    'ai_status', 'ai_error', 'ai_updated_at'
+  ];
+  v_optional_allowed constant text[] := array[
+    'transcript_raw',
+    'translated_transcript', 'transcript_zh',
     'transcript_ready', 'summary_ready', 'translation_ready', 'ai_pipeline_timing'
   ];
+  v_allowed constant text[] := v_required_allowed || v_optional_allowed;
   v_key text;
   v_key_count integer := 0;
   v_lease_token uuid;
   v_lease_expires_at timestamptz;
+  v_present_cols text[];
+  v_missing_required text[];
+  v_skipped_optional text[];
   v_cols text[];
   v_sets text;
   v_rows integer;
@@ -80,7 +91,9 @@ begin
       using errcode = '22023';
   end if;
 
-  -- 1. Lock the lease row first (FOR NO KEY UPDATE) and verify ownership + DB-clock expiry.
+  -- 1. Lock the lease row first (FOR NO KEY UPDATE) and verify ownership + live
+  --    database wall-clock expiry via clock_timestamp() (NOT transaction-start now(),
+  --    so waiting on a conflicting lock while the lease expires cannot bypass fencing).
   select l.lease_token, l.lease_expires_at
     into v_lease_token, v_lease_expires_at
     from public.recording_processing_leases l
@@ -92,13 +105,40 @@ begin
     return jsonb_build_object('applied', false, 'reason', 'lease_lost');
   end if;
 
-  if v_lease_expires_at <= now() then
+  if v_lease_expires_at <= clock_timestamp() then
     return jsonb_build_object('applied', false, 'reason', 'lease_expired');
   end if;
 
-  -- 2. Resolve allow-listed columns present in this deployment's public.recordings schema.
-  -- Optional columns (e.g. transcript_raw or v1 pipeline flags) absent in a given
-  -- deployment are skipped cleanly without weakening the allow-list check above.
+  -- 2. Inspect public.recordings schema for allow-listed columns present in this deployment.
+  select coalesce(array_agg(c.column_name::text order by c.ordinal_position), array[]::text[])
+    into v_present_cols
+    from information_schema.columns c
+   where c.table_schema = 'public'
+     and c.table_name = 'recordings'
+     and c.column_name = any (v_allowed);
+
+  -- Fail closed if any required processing column requested by p_patch is absent.
+  select array_agg(k order by k)
+    into v_missing_required
+    from jsonb_object_keys(p_patch) as k
+   where k = any (v_required_allowed)
+     and not (k = any (v_present_cols));
+
+  if v_missing_required is not null then
+    return jsonb_build_object(
+      'applied', false,
+      'reason', 'missing_required_columns',
+      'missing_required', to_jsonb(v_missing_required)
+    );
+  end if;
+
+  -- Explicitly record any optional compatibility columns skipped due to schema absence.
+  select coalesce(array_agg(k order by k), array[]::text[])
+    into v_skipped_optional
+    from jsonb_object_keys(p_patch) as k
+   where k = any (v_optional_allowed)
+     and not (k = any (v_present_cols));
+
   select array_agg(c.column_name::text order by c.ordinal_position)
     into v_cols
     from information_schema.columns c
@@ -107,8 +147,13 @@ begin
      and c.column_name = any (v_allowed)
      and p_patch ? c.column_name;
 
+  -- Empty effective mutation must never return applied=true.
   if v_cols is null then
-    return jsonb_build_object('applied', false, 'reason', 'no_writable_columns');
+    return jsonb_build_object(
+      'applied', false,
+      'reason', 'no_writable_columns',
+      'skipped_optional', to_jsonb(v_skipped_optional)
+    );
   end if;
 
   select string_agg(format('%1$I = r.%1$I', col), ', ')
@@ -131,7 +176,8 @@ begin
   return jsonb_build_object(
     'applied', true,
     'reason', 'applied',
-    'columns', to_jsonb(v_cols)
+    'columns', to_jsonb(v_cols),
+    'skipped_optional', to_jsonb(v_skipped_optional)
   );
 end;
 $$;

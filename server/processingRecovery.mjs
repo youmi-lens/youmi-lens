@@ -177,19 +177,22 @@ export function isFencingRejectionError(error) {
 function rejectionCodeForReason(reason) {
   if (reason === 'lease_lost') return FENCING_REJECTION_CODES.LEASE_LOST
   if (reason === 'lease_expired') return FENCING_REJECTION_CODES.LEASE_EXPIRED
+  if (reason === 'missing_required_columns') return 'MISSING_REQUIRED_COLUMNS'
+  if (reason === 'no_writable_columns') return 'NO_WRITABLE_COLUMNS'
   return FENCING_REJECTION_CODES.FENCE_UNAVAILABLE
 }
 
 /**
  * Atomic fenced write via public.fenced_update_recording: verifies non-expired
- * lease ownership (DB clock, FOR NO KEY UPDATE) and updates public.recordings in
- * ONE PostgreSQL transaction.
+ * lease ownership (DB clock_timestamp(), FOR NO KEY UPDATE) and updates
+ * public.recordings in ONE PostgreSQL transaction.
  *
  * FAIL CLOSED: anything other than an explicit `{ applied: true }` — an RPC error,
- * missing function, thrown network error, or malformed response — returns
- * `{ applied: false, ... }`. No unfenced fallback is ever attempted.
+ * missing function, missing required column, empty effective mutation, thrown
+ * network error, or malformed response — returns `{ applied: false, ... }`.
+ * No unfenced fallback is ever attempted.
  *
- * @returns {Promise<{applied: boolean, reason: string, columns?: string[], error?: unknown}>}
+ * @returns {Promise<{applied: boolean, reason: string, columns?: string[], skippedOptional?: string[], missingRequired?: string[], error?: unknown}>}
  */
 export async function fencedUpdateRecording(db, { recordingId, userId, leaseToken, patch }) {
   let res
@@ -209,9 +212,21 @@ export async function fencedUpdateRecording(db, { recordingId, userId, leaseToke
     return { applied: false, reason: 'rpc_bad_response' }
   }
   if (!d.applied) {
-    return { applied: false, reason: typeof d.reason === 'string' ? d.reason : 'not_applied' }
+    const out = { applied: false, reason: typeof d.reason === 'string' ? d.reason : 'not_applied' }
+    if (Array.isArray(d.missing_required)) out.missingRequired = d.missing_required
+    if (Array.isArray(d.skipped_optional)) out.skippedOptional = d.skipped_optional
+    return out
   }
-  return { applied: true, reason: 'applied', columns: Array.isArray(d.columns) ? d.columns : [] }
+  const columns = Array.isArray(d.columns) ? d.columns : []
+  if (columns.length === 0) {
+    return { applied: false, reason: 'rpc_empty_mutation' }
+  }
+  return {
+    applied: true,
+    reason: 'applied',
+    columns,
+    skippedOptional: Array.isArray(d.skipped_optional) ? d.skipped_optional : [],
+  }
 }
 
 /**
@@ -226,13 +241,14 @@ export async function fencedUpdateRecording(db, { recordingId, userId, leaseToke
  *   `recordings`; inserts, deletes, or mismatched filters throw so no unfenced write
  *   can slip through.
  */
-export function createFencedRecordingsDb(db, { recordingId, userId, leaseToken, onRejected = () => {} }) {
+export function createFencedRecordingsDb(db, { recordingId, userId, leaseToken, onRejected = () => {}, onSkippedOptional = () => {} }) {
   let lostReason = null
-  const makeError = (reason) => ({
+  const makeError = (reason, extra = {}) => ({
     error: {
       message: `PROCESSING_WRITE_REJECTED:${reason}`,
       code: rejectionCodeForReason(reason),
       reason,
+      ...extra,
     },
   })
   const recordings = () => ({
@@ -253,12 +269,18 @@ export function createFencedRecordingsDb(db, { recordingId, userId, leaseToken, 
             }
             if (lostReason) return makeError(lostReason)
             const r = await fencedUpdateRecording(db, { recordingId, userId, leaseToken, patch })
-            if (r.applied) return { error: null }
+            if (r.applied) {
+              if (r.skippedOptional?.length) onSkippedOptional(r.skippedOptional, Object.keys(patch ?? {}))
+              return { error: null, skippedOptional: r.skippedOptional ?? [] }
+            }
             if (r.reason === 'lease_lost' || r.reason === 'lease_expired') {
               lostReason = r.reason
             }
-            onRejected(r.reason, Object.keys(patch ?? {}))
-            return makeError(r.reason)
+            onRejected(r.reason, Object.keys(patch ?? {}), r)
+            return makeError(r.reason, {
+              ...(r.missingRequired ? { missingRequired: r.missingRequired } : {}),
+              ...(r.skippedOptional ? { skippedOptional: r.skippedOptional } : {}),
+            })
           }
           return run().then(resolve, reject_)
         },

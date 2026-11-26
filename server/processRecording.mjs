@@ -280,16 +280,74 @@ export async function handleProcessRecording(req, res) {
 
   let resumeStage = determineProcessingResumeStage(row)
   if (resumeStage === PROCESSING_RESUME_STAGES.COMPLETE) {
-    if (row.ai_status !== 'done' || row.ai_error) {
-      const { error: healErr } = await dbSb
+    if (row.ai_status === 'done' && !row.ai_error) {
+      res.status(200).json({ ok: true, status: 'already_complete', recordingId })
+      return
+    }
+    // Status heal needed (durable transcript + summaries present, but ai_status !== 'done'
+    // or ai_error still set). Never perform an unfenced UPDATE from a stale pre-lease
+    // snapshot: acquire the lease, re-read under ownership, and apply via fencedUpdateRecording.
+    if (!usingServiceRoleForRecordings) {
+      res.status(503).json({ ok: false, status: 'unavailable', error: 'Durable processing coordination is unavailable.' })
+      return
+    }
+    const healToken = newProcessingLeaseToken()
+    let healLease
+    try {
+      healLease = await acquireProcessingLease(dbSb, { recordingId, userId, leaseToken: healToken })
+    } catch (error) {
+      console.error('[process-recording] durable lease claim failed during complete heal', error)
+      res.status(503).json({ ok: false, status: 'unavailable', error: 'Processing coordination failed.' })
+      return
+    }
+    if (!healLease.acquired) {
+      res.status(202).json({ ok: true, status: 'already_processing', recordingId, deduped: true })
+      return
+    }
+    try {
+      const { data: freshRow, error: freshErr } = await dbSb
         .from('recordings')
-        .update({ ai_status: 'done', ai_error: null, ai_updated_at: new Date().toISOString() })
+        .select(PROCESSING_RECORDING_COLUMNS)
         .eq('id', recordingId)
         .eq('user_id', userId)
-      if (healErr) logPostgrestError('heal complete recording status', healErr, { recordingId })
+        .maybeSingle()
+      if (freshErr || !freshRow) {
+        if (freshErr) logPostgrestError('heal complete recording refresh', freshErr, { recordingId })
+        res.status(404).json({ error: 'Recording not found.' })
+        return
+      }
+      if (determineProcessingResumeStage(freshRow) === PROCESSING_RESUME_STAGES.COMPLETE) {
+        if (freshRow.ai_status !== 'done' || freshRow.ai_error) {
+          const heal = await fencedUpdateRecording(dbSb, {
+            recordingId,
+            userId,
+            leaseToken: healToken,
+            patch: { ai_status: 'done', ai_error: null, ai_updated_at: new Date().toISOString() },
+          })
+          if (!heal.applied) {
+            logPostgrestError('heal complete recording status', heal.error ?? { message: heal.reason }, { recordingId })
+            if (heal.reason === 'lease_lost' || heal.reason === 'lease_expired') {
+              res.status(202).json({ ok: true, status: 'already_processing', recordingId, deduped: true })
+              return
+            }
+            res.status(500).json({ error: 'Could not update recording.' })
+            return
+          }
+        }
+        res.status(200).json({ ok: true, status: 'already_complete', recordingId })
+        return
+      }
+      // Recording changed before we acquired the lease and is no longer COMPLETE;
+      // refresh local snapshot and continue into the normal quota + lease flow.
+      Object.assign(row, freshRow)
+      resumeStage = determineProcessingResumeStage(row)
+    } finally {
+      try {
+        await releaseProcessingLease(dbSb, { recordingId, leaseToken: healToken })
+      } catch (error) {
+        console.error('[process-recording] durable lease release failed after complete heal', error)
+      }
     }
-    res.status(200).json({ ok: true, status: 'already_complete', recordingId })
-    return
   }
   if (resumeStage === PROCESSING_RESUME_STAGES.UNRECOVERABLE) {
     res.status(409).json({
@@ -384,6 +442,24 @@ export async function handleProcessRecording(req, res) {
   }
   resumeStage = determineProcessingResumeStage(claimedRow)
   if (resumeStage === PROCESSING_RESUME_STAGES.COMPLETE) {
+    if (claimedRow.ai_status !== 'done' || claimedRow.ai_error) {
+      const heal = await fencedUpdateRecording(dbSb, {
+        recordingId,
+        userId,
+        leaseToken,
+        patch: { ai_status: 'done', ai_error: null, ai_updated_at: new Date().toISOString() },
+      })
+      if (!heal.applied) {
+        logPostgrestError('post-claim heal complete recording status', heal.error ?? { message: heal.reason }, { recordingId })
+        await releaseClaim()
+        if (heal.reason === 'lease_lost' || heal.reason === 'lease_expired') {
+          res.status(202).json({ ok: true, status: 'already_processing', recordingId, deduped: true })
+          return
+        }
+        res.status(500).json({ error: 'Could not update recording.' })
+        return
+      }
+    }
     await releaseClaim()
     res.status(200).json({ ok: true, status: 'already_complete', recordingId })
     return

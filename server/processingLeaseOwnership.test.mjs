@@ -155,14 +155,43 @@ describe('processRecording.mjs atomic fencing wiring', () => {
     expect(job).toContain('if (!isFencingRejectionError(doneErr))')
   })
 
-  it('keeps only the justified pre-lease COMPLETE heal write outside runJob (helpers take fenced dbSb)', () => {
+  it('rejects empty effective mutations and surfaces missing_required_columns and skipped_optional explicitly', async () => {
+    const emptyApplied = rpcDb(async () => ({ data: { applied: true, reason: 'applied', columns: [] }, error: null }))
+    expect(await fencedUpdateRecording(emptyApplied, { ...args, patch: { transcript_raw: 'x' } })).toEqual({
+      applied: false,
+      reason: 'rpc_empty_mutation',
+    })
+
+    const missingReq = rpcDb(async () => ({
+      data: { applied: false, reason: 'missing_required_columns', missing_required: ['source_summary'] },
+      error: null,
+    }))
+    expect(await fencedUpdateRecording(missingReq, { ...args, patch: { source_summary: 'S', ai_status: 'done' } })).toEqual({
+      applied: false,
+      reason: 'missing_required_columns',
+      missingRequired: ['source_summary'],
+    })
+
+    const skippedOpt = rpcDb(async () => ({
+      data: { applied: true, reason: 'applied', columns: ['transcript', 'ai_status'], skipped_optional: ['transcript_raw'] },
+      error: null,
+    }))
+    expect(await fencedUpdateRecording(skippedOpt, { ...args, patch: { transcript: 'T', transcript_raw: 'R', ai_status: 'transcript_ready' } })).toEqual({
+      applied: true,
+      reason: 'applied',
+      columns: ['transcript', 'ai_status'],
+      skippedOptional: ['transcript_raw'],
+    })
+  })
+
+  it('has ZERO unfenced recordings updates outside runJob (even complete status healing is lease-fenced)', () => {
     const runJobIdx = source.indexOf('async function runJob')
     const directOutsideRunJob = [...source.matchAll(/\.from\('recordings'\)\s*\n?\s*\.update\(/g)]
       .map((m) => m.index)
       .filter((idx) => idx < runJobIdx)
-    // 1. tryOptionalV1PipelineExtras (called only with fenced dbSb inside runJob)
-    // 2. persistTranslatedTranscript (called only with fenced dbSb inside runJob)
-    // 3. handleProcessRecording pre-lease COMPLETE status heal (row already durably complete)
-    expect(directOutsideRunJob).toHaveLength(3)
+    // ONLY the two helper functions called exclusively with the fenced dbSb inside runJob:
+    // 1. tryOptionalV1PipelineExtras
+    // 2. persistTranslatedTranscript
+    expect(directOutsideRunJob).toHaveLength(2)
   })
 })
